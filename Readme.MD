@@ -145,7 +145,7 @@ The fusion layer demonstrates that combining external fact-checking signals with
 
 **1. Clone**
 ```bash
-git clone https://github.com/yamireddy04/fakenews_detector
+git clone https://github.com/yamini-nlp/fakenews_detector
 cd fakenews_detector
 ```
 

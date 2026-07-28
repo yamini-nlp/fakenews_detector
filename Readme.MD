@@ -92,8 +92,6 @@ Input (title + body, optional propagation_graph)
 
 `tests/tests_pipelines.py` — 348 lines, ~20 test cases across five classes: dataset loaders (LIAR/CSV parsing, label mapping, split ratios), the fact-check client (rating normalization, disk cache, a mocked Google API response, claim extraction), the propagation analyzer (BFS depth, bot-ratio scoring on a constructed 5-node graph), the fusion pipeline (all-fake-signals case, no-data graceful degradation, batch detection, the `evaluate()` metrics path), and the FastAPI endpoints (mocked pipeline, `/health`, `/detect`). External network calls (Google Fact Check, ClaimBuster) are mocked; the classifier tests instantiate a real `xlm-roberta-base` model to check output shape and key structure, not to test accuracy.
 
-**What's not in the repo:** there is no `eval/` directory, no results file, and no persisted output from `FakeNewsDetectionPipeline.evaluate()` — the method exists (precision/recall/F1/accuracy per class) and is unit-tested with mocked components, but has not been run against the held-out LIAR test split within this codebase. No accuracy figure is claimed here for that reason.
-
 ---
 
 ## 🛠️ Tech Stack

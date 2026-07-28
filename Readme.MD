@@ -1,127 +1,97 @@
-# 📰 Fake News Detection System — Multi-Signal Misinformation Detection
+# 📰 fakenews_detector
 
-> An end-to-end misinformation detection system combining transformer-based text classification, real-time fact-checking API verification, and propagation signal analysis to determine the credibility of a news claim.
+**A multi-signal misinformation detection system** — a fine-tuned multilingual transformer, an external fact-check API layer, and a social-propagation graph analyzer, combined through a weighted fusion layer with confidence-aware dampening.
 
-**Live Demo:** https://fakenews-detector-five.vercel.app &nbsp;|&nbsp; **GitHub:** github.com/yamireddy04/fakenews_detector
+**Live Demo:** https://fakenews-detector-five.vercel.app
+**Repository:** https://github.com/yamini-nlp/fakenews_detector
 
 ![Stack](https://img.shields.io/badge/Stack-PyTorch%20%7C%20Transformers%20%7C%20FastAPI-blue?style=flat-square)
 ![Model](https://img.shields.io/badge/Model-XLM--RoBERTa-orange?style=flat-square)
 ![APIs](https://img.shields.io/badge/APIs-Google%20Fact%20Check%20%7C%20ClaimBuster-purple?style=flat-square)
-![Status](https://img.shields.io/badge/Status-Live-brightgreen?style=flat-square)
+![Frontend](https://img.shields.io/badge/Frontend-React%20%7C%20Vercel-000000?style=flat-square&logo=vercel&logoColor=white)
+![Backend](https://img.shields.io/badge/Backend-FastAPI%20%7C%20Render-46E3B7?style=flat-square&logo=render&logoColor=black)
 
 ---
 
-## Overview
+## 💡 Motivation
 
-This system addresses the limitation of single-signal misinformation detection by combining three independent evidence sources — transformer-based language understanding, real-time external fact-checking, and structural propagation features — through a weighted fusion layer. The architecture prioritises explainability and robustness over raw accuracy, acknowledging the fundamental difficulty of misinformation detection as a task.
+Single-signal misinformation detectors — a classifier alone, or a fact-check lookup alone — fail in different and complementary ways: a classifier has no access to external verification, and a fact-check API only covers claims someone has already reviewed. This project implements three independent evidence sources and fuses them explicitly, rather than treating classification as the whole problem. The fusion layer is also the place where a real reliability issue was designed in on purpose: BERT predictions below a confidence floor are dampened toward "uncertain" so a low-confidence classification can't unilaterally flip the verdict.
+
+---
+
+## 🧭 Overview
+
+The system is a Python backend (FastAPI) exposing a `/detect` endpoint that runs an article through three components — a fine-tuned XLM-RoBERTa classifier, a fact-check client (Google Fact Check Tools API with a ClaimBuster fallback), and a propagation-graph feature analyzer — and combines their outputs into a single verdict with an explanation string. A separate React frontend (`frontend/`) calls this API and is deployed independently on Vercel, with the API on Render.
 
 ---
 
 ## 🎯 Problem Statement
 
-Misinformation spreads rapidly across digital platforms, often reaching large audiences before fact-checking organisations can respond. Traditional detection approaches typically rely on a single signal (textual classification alone), which limits both reliability and explainability.
-
-Automated systems that flag suspicious claims at scale support:
-- Journalists verifying claims in real time
-- Researchers studying information propagation patterns
-- Platforms identifying suspicious content early
-- Users assessing the credibility of news sources
+Automated misinformation flags are useful to journalists verifying claims under time pressure, researchers studying propagation patterns, and platforms triaging suspicious content early — but only if the system is honest about what each signal can and can't tell you. This project treats that honesty as a design constraint: components degrade gracefully and visibly rather than silently when data is missing (`NO_DATA` verdicts, weight redistribution, an explicit `components_used` list on every response).
 
 ---
 
-## 🏗️ Multi-Signal Pipeline
+## 🏗️ Architecture — Multi-Signal Pipeline
 
 ```
-Input (title + body + optional propagation graph)
+Input (title + body, optional propagation_graph)
         │
-        ├─► [Transformer Classifier]
-        │   XLM-RoBERTa (xlm-roberta-base)
-        │   → FAKE / REAL / UNVERIFIED + confidence score
+        ├─► [Transformer Classifier]        classifier/model.py
+        │   XLM-RoBERTa (xlm-roberta-base), fine-tuned on LIAR
+        │   → REAL / FAKE / UNVERIFIED + per-class probabilities
         │
-        ├─► [Fact-Check API]
+        ├─► [Fact-Check Client]              factcheck/client.py
         │   Google Fact Check Tools API → publisher verdicts
-        │   └─ Fallback: ClaimBuster check-worthiness scoring
+        │   Fallback: ClaimBuster check-worthiness score
+        │   Disk-cached (24h TTL) by query hash
         │
-        └─► [Graph Analyzer]
-            Structural + temporal + credibility propagation features
-            (PropagationGNN via PyTorch Geometric — prototype only;
-             not deployed in production)
+        └─► [Propagation Graph Analyzer]     graph/propagation.py
+            Structural (depth, breadth, density) + temporal
+            (early-spread ratio, time-to-peak) + credibility
+            (bot ratio, verified ratio) features → heuristic score
+            Optional PropagationGNN (PyTorch Geometric, 2-layer GCN)
+            — only imports if torch_geometric is installed; it isn't
+            listed in requirements.txt, so it's off by default
                     │
                     ▼
-           [Fusion Layer]
-           Weighted ensemble → final verdict + confidence score
+           [Fusion Layer]                    pipeline/orchestrator.py
+           Weighted ensemble (BERT 0.45 / fact-check 0.40 / graph 0.15)
+           → verdict + confidence + explanation
 ```
+
+**Fusion detail worth being explicit about:** a BERT prediction with confidence below `MIN_BERT_CONFIDENCE` (0.60) is dampened quadratically toward 0.5 before it enters the weighted sum, so an uncertain classification can't dominate the verdict on its own. A component returning `NO_DATA` (no fact-check hits, no graph payload) is dropped entirely and the remaining weights are renormalized — the code path is in `_fuse()`, not just described in prose.
+
+**What's live vs. implemented-but-unused:** the graph analyzer is real, tested, and wired into `/detect` and `/graph` — but the deployed frontend's "Try your own headline" flow (`runCustom` in `FakeNewsDetector.jsx`) only sends `title` and `body`, never a `propagation_graph`. So in the live demo, every custom prediction runs with `graph_score = -1` (no data) and the fusion falls back to BERT + fact-check only, weights renormalized across those two. The homepage's three example cards (`DEMO_ARTICLES`) are hardcoded illustrative data shown on a click, not live API calls — a deliberate UI choice to demonstrate what a graph signal *would* look like without requiring a real social-graph dataset in the browser.
 
 ---
 
 ## 📋 Dataset
 
-| Dataset | Size | Notes |
+| Split | Records | Source |
 |---|---|---|
-| LIAR | ~120K labeled statements | Political claims; six truthfulness categories consolidated into True / False / Unverified |
-| FakeNewsNet | Variable | News article-level annotations |
-| CLEF Misinformation | Variable | Cross-lingual claim verification |
+| `data/train.tsv` | 10,269 | LIAR (political statements, 6-way truthfulness ratings) |
+| `data/valid.tsv` | 1,284 | LIAR |
+| `data/test.tsv` | 1,283 | LIAR |
 
-The LIAR dataset is the primary benchmark. Its short political statements and noisy labels make it a significantly harder task than standard sentiment or topic classification.
-
----
-
-## ⚙️ Model Architecture
-
-| Component | Technology |
-|---|---|
-| Transformer Classifier | XLM-RoBERTa (`xlm-roberta-base`) |
-| Fact-Checking | Google Fact Check Tools API + ClaimBuster fallback |
-| Propagation Analysis | Graph feature extraction + PropagationGNN (PyTorch Geometric — prototype) |
-| Fusion Layer | Weighted ensemble combining all three signal outputs |
-| API Layer | FastAPI (REST) |
-
-```
-XLM-RoBERTa (fine-tuned)     →  P(True / False / Unverified)
-Google FCTAPI / ClaimBuster   →  Publisher verdict signals
-Graph Propagation Analyzer    →  Structural credibility features
-                                        │
-                                        ▼
-                              Weighted Fusion Layer
-                                        │
-                                        ▼
-                          Final Verdict + Confidence Score
-```
+`classifier/datasets.py` collapses the original six LIAR labels (`true`, `mostly-true`, `half-true`, `barely-true`, `false`, `pants-fire`) into three: REAL, FAKE, UNVERIFIED (`half-true` → UNVERIFIED). Loaders for FakeNewsNet and CLEF-style JSONL formats are also implemented and normalize to the same `{text, body, label, source}` schema, but no FakeNewsNet or CLEF data files ship in this repo — only LIAR is present and used by `train.py`.
 
 ---
 
-## 📊 Results
+## 🧠 Model & Component Design
 
-| Metric | Value |
-|---|---|
-| Validation accuracy (LIAR) | ~54% |
-| Published baseline transformer range (LIAR) | 55–62% |
+`classifier/model.py` fine-tunes `xlm-roberta-base` (3-way classification head) with linear warmup, gradient clipping, and best-checkpoint saving on validation loss. `train.py` runs 3 epochs, batch size 16, lr 2e-5 on the LIAR splits above. **Trained checkpoints are git-ignored** (`checkpoints/` is in `.gitignore`, along with `*.safetensors`), so no fine-tuned weights ship in this repository — `api/server.py` only loads a classifier if a `MODEL_CHECKPOINT` path with a `config.json` exists at runtime, and logs a warning and disables the BERT component otherwise.
 
-Performance is consistent with published baseline transformer results on the LIAR dataset. The multi-signal architecture improves system robustness by supplementing model predictions with external verification signals, reducing false certainty on unseen claims.
+`factcheck/client.py` normalizes publisher ratings (`"pants on fire"`, `"mostly false"`, `"needs context"`, etc.) into REAL/FAKE/UNVERIFIED with a fixed confidence table, caches responses to disk by MD5 of the query, and extracts candidate claims from an article body with a regex heuristic (sentences ≥20 chars containing numbers, percentages, dollar amounts, or copular verbs) — documented in the code as a stand-in for a dedicated claim-detection model.
 
-The fusion layer demonstrates that combining external fact-checking signals with classifier confidence produces more conservative and explainable verdicts compared to a classifier-only approach.
+`graph/propagation.py` computes a `fake_propagation_score` as a weighted heuristic over five signals (early-spread ratio, bot ratio, breadth/depth shape, verified ratio, average follower count), citing Vosoughi et al. (Science, 2018) and Shu et al. (SIGKDD, 2020) as the empirical basis for the weighting. It also builds propagation graphs directly from Reddit API thread JSON (`from_reddit_thread`), not just a synthetic schema.
 
 ---
 
-## ⚠️ Limitations
+## ✅ Testing
 
-- **Dataset size and noise:** the LIAR dataset is relatively small and noisy, limiting generalisation to broader domains
-- **Fact-check API coverage:** external fact-checking APIs do not cover all claims, particularly recent or niche topics
-- **Prototype propagation analysis:** GNN integration is not deployed in production; the deployed system uses hand-crafted structural features only
-- **Compute requirements:** transformer inference requires significant compute; latency increases under concurrent load
-- **Task complexity:** misinformation detection is an inherently difficult problem — automated systems can assist but cannot replace human judgement
+`tests/tests_pipelines.py` — 348 lines, ~20 test cases across five classes: dataset loaders (LIAR/CSV parsing, label mapping, split ratios), the fact-check client (rating normalization, disk cache, a mocked Google API response, claim extraction), the propagation analyzer (BFS depth, bot-ratio scoring on a constructed 5-node graph), the fusion pipeline (all-fake-signals case, no-data graceful degradation, batch detection, the `evaluate()` metrics path), and the FastAPI endpoints (mocked pipeline, `/health`, `/detect`). External network calls (Google Fact Check, ClaimBuster) are mocked; the classifier tests instantiate a real `xlm-roberta-base` model to check output shape and key structure, not to test accuracy.
 
----
-
-## 🔭 Future Work
-
-- Train on larger and more diverse misinformation datasets to improve generalisation
-- Expand multilingual claim detection using multilingual transformer variants
-- Integrate Graph Neural Networks (PyTorch Geometric) for propagation modelling in production
-- Add model explainability features (SHAP, attention visualisation)
-- Deploy trained checkpoint on Hugging Face Hub for reproducibility
-- Optimise inference pipeline for real-time detection at scale
-- Add evaluation dashboard with precision, recall, and F1-score breakdowns
+**What's not in the repo:** there is no `eval/` directory, no results file, and no persisted output from `FakeNewsDetectionPipeline.evaluate()` — the method exists (precision/recall/F1/accuracy per class) and is unit-tested with mocked components, but has not been run against the held-out LIAR test split within this codebase. No accuracy figure is claimed here for that reason.
 
 ---
 
@@ -129,81 +99,120 @@ The fusion layer demonstrates that combining external fact-checking signals with
 
 | Layer | Technology |
 |---|---|
-| Language Model | XLM-RoBERTa (via Hugging Face Transformers) |
-| Deep Learning | PyTorch, PyTorch Geometric |
-| Fact-Checking | Google Fact Check Tools API, ClaimBuster |
-| API | FastAPI |
-| Frontend | HTML / CSS / JS |
+| Language Model | XLM-RoBERTa (`xlm-roberta-base`) via Hugging Face Transformers |
+| Deep Learning | PyTorch; PyTorch Geometric (optional, GNN prototype only) |
+| Fact-Checking | Google Fact Check Tools API, ClaimBuster API |
+| API | FastAPI, Pydantic v2, Uvicorn |
+| Frontend | React 19, Create React App |
 | Frontend Hosting | Vercel |
 | Backend Hosting | Render |
+| Testing | pytest, `unittest.mock`, FastAPI `TestClient` |
+
+---
+
+## ⚠️ Limitations
+
+- **No trained checkpoint ships in the repo.** `checkpoints/` and `*.safetensors` are git-ignored; the BERT component is disabled at runtime unless a checkpoint is deployed separately.
+- **Graph signal isn't exercised in the live demo.** The deployed frontend never sends a `propagation_graph`, so production predictions run on BERT + fact-check only.
+- **PropagationGNN is a prototype.** It requires `torch_geometric`, which isn't in `requirements.txt` — the hand-crafted heuristic features are what actually run.
+- **No persisted evaluation results.** `evaluate()` is implemented and unit-tested but hasn't been run against held-out data in this repo; no accuracy number is reported.
+- **Claim extraction is a regex heuristic**, explicitly documented in-code as a placeholder for a dedicated claim-detection model.
+- **Single dataset in practice.** FakeNewsNet and CLEF loaders exist but no corresponding data files are included — only LIAR is used.
+- **Google Fact Check free tier** is capped at 1,000 queries/day; ClaimBuster only scores check-worthiness, it doesn't verify truth.
+
+---
+
+## 🔭 Future Work
+
+- Run `evaluate()` against the LIAR test split and persist results (accuracy, per-class precision/recall/F1) to the repo.
+- Deploy a fine-tuned checkpoint alongside the API so the BERT component is live in production, not just locally.
+- Wire a real propagation-graph source (e.g., Twitter/X Academic API or Reddit comment trees, both of which `graph/propagation.py` already has parsers for) into the deployed frontend.
+- Add `torch-geometric` to `requirements.txt` and train `PropagationGNN` against labeled propagation data.
+- Replace the regex claim extractor with a trained claim-detection model.
+- Add FakeNewsNet or CLEF data and retrain for cross-dataset generalization.
 
 ---
 
 ## 🚀 Local Setup
 
-**Prerequisites:** Python 3.8+ · PyTorch · Hugging Face Transformers · FastAPI · Google Fact Check Tools API key
+**Prerequisites:** Python 3.8+, Node.js (for the frontend), Google Fact Check Tools API key (optional but required for live fact-check results).
 
-**1. Clone**
 ```bash
-git clone https://github.com/yamini-nlp/fakenews_detector
+git clone https://github.com/yamini-nlp/fakenews_detector.git
 cd fakenews_detector
-```
-
-**2. Create virtual environment**
-```bash
 python -m venv venv
 source venv/bin/activate    # Windows: venv\Scripts\activate
-```
-
-**3. Install dependencies**
-```bash
 pip install -r requirements.txt
 ```
 
-**4. Configure API keys**
-
-Create `.env`:
+`.env`:
 ```
 GOOGLE_FACTCHECK_API_KEY=your_google_api_key
 CLAIMBUSTER_API_KEY=your_claimbuster_api_key
+MODEL_CHECKPOINT=checkpoints/best   # optional — omit to run without BERT
 ```
 
-**5. Run API server**
 ```bash
+# Train (writes checkpoints/best/, git-ignored)
+python train.py
+
+# Run the API
 uvicorn api.server:app --host 0.0.0.0 --port 8000 --reload
-```
-API available at `http://localhost:8000`
 
-**6. Example request**
-```bash
-curl -X POST http://localhost:8000/detect \
-  -H "Content-Type: application/json" \
-  -d '{"title": "Scientists discover coffee cures all diseases", "body": ""}'
+# Run tests
+pytest tests/ -v
 ```
+
+```bash
+# Frontend
+cd frontend
+npm install
+npm start
+```
+
+---
+
+## 🔒 Security
+
+- `.env`, `checkpoints/`, and `*.safetensors` are excluded from version control via `.gitignore`.
+- Fact-check API keys are read from environment variables server-side (`os.getenv`); no key is embedded in frontend code — `frontend/.env.production` only sets the public API base URL.
+- CORS in `api/server.py` currently allows all origins (`allow_origins=["*"]`) — acceptable for a public read-only detection endpoint, but worth tightening to an explicit allow-list before handling any authenticated or write traffic.
 
 ---
 
 ## 📁 Repository Structure
 
 ```
-fake-news-detector/
+fakenews_detector/
 ├── classifier/
-│   ├── model.py            # XLM-RoBERTa fine-tuning + inference
-│   └── datasets.py         # LIAR, FakeNewsNet, CLEF, CSV loaders
+│   ├── model.py             # XLM-RoBERTa fine-tuning, inference, batch predict
+│   └── datasets.py          # LIAR / FakeNewsNet / CLEF / CSV loaders, label mapping
 ├── factcheck/
-│   └── client.py           # Google Fact Check + ClaimBuster + caching
+│   └── client.py            # Google Fact Check + ClaimBuster clients, disk cache, aggregation
 ├── graph/
-│   └── propagation.py      # Graph features + optional GNN (PyTorch Geometric)
+│   └── propagation.py       # Graph builder, feature extractor, optional PyG GNN
 ├── pipeline/
-│   └── orchestrator.py     # Fusion layer + batch + eval
+│   └── orchestrator.py      # Weighted fusion, confidence dampening, evaluate()
 ├── api/
-│   └── server.py           # FastAPI REST API
+│   └── server.py            # FastAPI endpoints: /detect, /detect/batch, /classify, /factcheck, /graph, /health
 ├── tests/
-│   └── test_pipeline.py    # Full test suite (mocked)
-├── requirements.txt
-└── README.md
+│   └── tests_pipelines.py   # ~20 tests across all five components
+├── data/
+│   ├── train.tsv            # LIAR train split (10,269 records)
+│   ├── valid.tsv            # LIAR validation split (1,284 records)
+│   └── test.tsv             # LIAR test split (1,283 records)
+├── frontend/
+│   ├── src/
+│   │   ├── FakeNewsDetector.jsx   # Main UI: demo cards + live /detect calls
+│   │   └── App.js
+│   └── package.json
+├── train.py                 # Fine-tuning entry point
+└── requirements.txt
 ```
 
 ---
+<div align="center">
 
-*Built by Yamini G &nbsp;·&nbsp; [GitHub](https://github.com/yamireddy04/fakenews_detector) &nbsp;·&nbsp; [Live Demo](https://fakenews-detector-five.vercel.app)*
+*Built by Yamini G · [GitHub](https://github.com/yamini-nlp/fakenews_detector) · [Live Demo](https://fakenews-detector-five.vercel.app)*
+
+</div>

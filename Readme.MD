@@ -3,6 +3,7 @@
 **A multi-signal misinformation detection system** — a fine-tuned multilingual transformer, an external fact-check API layer, and a social-propagation graph analyzer, combined through a weighted fusion layer with confidence-aware dampening.
 
 **Live Demo:** https://fakenews-detector-five.vercel.app
+
 **Repository:** https://github.com/yamini-nlp/fakenews_detector
 
 ![Stack](https://img.shields.io/badge/Stack-PyTorch%20%7C%20Transformers%20%7C%20FastAPI-blue?style=flat-square)

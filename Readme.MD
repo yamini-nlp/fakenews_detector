@@ -82,7 +82,7 @@ Input (title + body, optional propagation_graph)
 
 `classifier/model.py` fine-tunes `xlm-roberta-base` (3-way classification head) with linear warmup, gradient clipping, and best-checkpoint saving on validation loss. `train.py` runs 3 epochs, batch size 16, lr 2e-5 on the LIAR splits above. **Trained checkpoints are git-ignored** (`checkpoints/` is in `.gitignore`, along with `*.safetensors`), so no fine-tuned weights ship in this repository — `api/server.py` only loads a classifier if a `MODEL_CHECKPOINT` path with a `config.json` exists at runtime, and logs a warning and disables the BERT component otherwise.
 
-`factcheck/client.py` normalizes publisher ratings (`"pants on fire"`, `"mostly false"`, `"needs context"`, etc.) into REAL/FAKE/UNVERIFIED with a fixed confidence table, caches responses to disk by MD5 of the query, and extracts candidate claims from an article body with a regex heuristic (sentences ≥20 chars containing numbers, percentages, dollar amounts, or copular verbs) — documented in the code as a stand-in for a dedicated claim-detection model.
+`factcheck/client.py` normalizes publisher ratings (`"pants on fire"`, `"mostly false"`, `"needs context"`, etc.) into REAL/FAKE/UNVERIFIED with a fixed confidence table, caches responses to disk by MD5 of the query, and extracts candidate claims from an article body with a regex heuristic (sentences ≥20 chars containing numbers, percentages, dollar amounts, or copular verbs) — documented in the code as a stand-in for a dedicated claim-detection model. **This normalization has a real bug** (see Limitations): it matches ratings by checking whether each dictionary key is a substring of the input rating, in dictionary insertion order, rather than checking for the most specific match. Because the generic key `"true"` is inserted before `"half true"` and `"mostly true"`, any rating string that *contains* "true" — including PolitiFact's own `"Half True"` and `"Mostly True"` categories — matches the generic `"true"` entry first and is normalized to REAL at 0.95 confidence instead of its intended UNVERIFIED/REAL-with-lower-confidence value. This is caught by the repo's own test suite (`test_normalize_rating` currently fails).
 
 `graph/propagation.py` computes a `fake_propagation_score` as a weighted heuristic over five signals (early-spread ratio, bot ratio, breadth/depth shape, verified ratio, average follower count), citing Vosoughi et al. (Science, 2018) and Shu et al. (SIGKDD, 2020) as the empirical basis for the weighting. It also builds propagation graphs directly from Reddit API thread JSON (`from_reddit_thread`), not just a synthetic schema.
 
@@ -90,7 +90,15 @@ Input (title + body, optional propagation_graph)
 
 ## ✅ Testing
 
-`tests/tests_pipelines.py` — 348 lines, ~20 test cases across five classes: dataset loaders (LIAR/CSV parsing, label mapping, split ratios), the fact-check client (rating normalization, disk cache, a mocked Google API response, claim extraction), the propagation analyzer (BFS depth, bot-ratio scoring on a constructed 5-node graph), the fusion pipeline (all-fake-signals case, no-data graceful degradation, batch detection, the `evaluate()` metrics path), and the FastAPI endpoints (mocked pipeline, `/health`, `/detect`). External network calls (Google Fact Check, ClaimBuster) are mocked; the classifier tests instantiate a real `xlm-roberta-base` model to check output shape and key structure, not to test accuracy.
+`tests/tests_pipelines.py` — 348 lines, 23 test cases across six classes: the BERT classifier (dataset tokenization/concatenation, prediction shape and batch inference — instantiates a real `xlm-roberta-base` model to check output shape and key structure, not to test accuracy), dataset loaders (LIAR/CSV parsing, label mapping, split ratios), the fact-check client (rating normalization, disk cache, a mocked Google API response, claim extraction), the propagation analyzer (BFS depth, bot-ratio scoring on a constructed 5-node graph), the fusion pipeline (all-fake-signals case, no-data graceful degradation, batch detection, the `evaluate()` metrics path), and the FastAPI endpoints (mocked pipeline, `/health`, `/detect`). External network calls (Google Fact Check, ClaimBuster) are mocked.
+
+**Current status:** running the suite (`pytest tests/ -v`) turns up one genuine failure independent of environment: `TestFactChecker::test_normalize_rating`, which fails against the substring-matching bug described above (`_normalize_rating("Half True")` returns `("REAL", 0.95)` instead of the expected `("UNVERIFIED", 0.50)`). The four `TestFakeNewsClassifier` tests require network access to Hugging Face Hub to download `xlm-roberta-base` and will fail in a network-restricted environment for that reason alone; they are unrelated to the rating-normalization bug.
+
+```bash
+pytest tests/ -v
+```
+
+Mocks for external calls (Google Fact Check, ClaimBuster) live inline in the test file via `unittest.mock` — there is no separate fixtures directory for the Python suite.
 
 ---
 
@@ -112,6 +120,7 @@ Input (title + body, optional propagation_graph)
 ## ⚠️ Limitations
 
 - **No trained checkpoint ships in the repo.** `checkpoints/` and `*.safetensors` are git-ignored; the BERT component is disabled at runtime unless a checkpoint is deployed separately.
+- **Rating-normalization bug affects common PolitiFact-style ratings.** `_normalize_rating()` in `factcheck/client.py` matches by substring in dictionary insertion order rather than by most-specific match. Because `"true"` is checked before `"half true"` / `"mostly true"`, any incoming rating containing the substring "true" — including the very common `"Half True"` and `"Mostly True"` PolitiFact categories — is misnormalized to `("REAL", 0.95)`. This is demonstrated by a currently-failing unit test (`test_normalize_rating`) and would need to be fixed (e.g., by sorting candidate keys by length, longest first, before matching) for the fact-check signal to be reliable on real publisher data.
 - **Graph signal isn't exercised in the live demo.** The deployed frontend never sends a `propagation_graph`, so production predictions run on BERT + fact-check only.
 - **PropagationGNN is a prototype.** It requires `torch_geometric`, which isn't in `requirements.txt` — the hand-crafted heuristic features are what actually run.
 - **No persisted evaluation results.** `evaluate()` is implemented and unit-tested but hasn't been run against held-out data in this repo; no accuracy number is reported.
@@ -123,6 +132,7 @@ Input (title + body, optional propagation_graph)
 
 ## 🔭 Future Work
 
+- Fix `_normalize_rating()` to match on the longest/most-specific key rather than dictionary insertion order, and extend `test_normalize_rating` to cover `"Mostly True"` and `"Mostly False"` explicitly.
 - Run `evaluate()` against the LIAR test split and persist results (accuracy, per-class precision/recall/F1) to the repo.
 - Deploy a fine-tuned checkpoint alongside the API so the BERT component is live in production, not just locally.
 - Wire a real propagation-graph source (e.g., Twitter/X Academic API or Reddit comment trees, both of which `graph/propagation.py` already has parsers for) into the deployed frontend.
@@ -195,7 +205,7 @@ fakenews_detector/
 ├── api/
 │   └── server.py            # FastAPI endpoints: /detect, /detect/batch, /classify, /factcheck, /graph, /health
 ├── tests/
-│   └── tests_pipelines.py   # ~20 tests across all five components
+│   └── tests_pipelines.py   # 23 tests across all six components
 ├── data/
 │   ├── train.tsv            # LIAR train split (10,269 records)
 │   ├── valid.tsv            # LIAR validation split (1,284 records)
@@ -212,6 +222,6 @@ fakenews_detector/
 ---
 <div align="center">
 
-*Built by Yamini G · [GitHub](https://github.com/yamini-nlp/fakenews_detector) · [Live Demo](https://fakenews-detector-five.vercel.app)*
+*Built by [Yamini G](https://github.com/yamini-nlp)*
 
 </div>

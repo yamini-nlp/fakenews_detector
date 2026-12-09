@@ -38,48 +38,35 @@ except ImportError:
     HAS_NP = False
 
 
-# ---------------------------------------------------------------------------
-# Data models
-# ---------------------------------------------------------------------------
-
 @dataclass
 class GraphFeatures:
     """Feature vector extracted from a propagation tree."""
-    # Structural
     num_nodes: int = 0
     num_edges: int = 0
     max_depth: int = 0
     avg_depth: float = 0.0
     max_breadth: int = 0
     branching_factor: float = 0.0
-    # Temporal
-    time_to_peak_spread_min: float = 0.0   # minutes from root to max retweets/hour
+    time_to_peak_spread_min: float = 0.0
     total_spread_duration_min: float = 0.0
-    early_spread_ratio: float = 0.0        # % of shares in first 30 min
-    # User credibility
+    early_spread_ratio: float = 0.0
     bot_ratio: float = 0.0
     verified_ratio: float = 0.0
     avg_follower_count: float = 0.0
-    # Graph topology
     density: float = 0.0
     clustering_coeff: float = 0.0
-    # Derived score
-    fake_propagation_score: float = 0.0    # 0=likely real, 1=likely fake
+    fake_propagation_score: float = 0.0
 
 
 @dataclass
 class PropagationGraph:
     """In-memory representation of a news propagation tree."""
     root_id: str
-    nodes: dict = field(default_factory=dict)   # id → attrs
-    children: dict = field(default_factory=lambda: defaultdict(list))  # parent → [children]
-    edges: list = field(default_factory=list)   # [(from, to, attrs)]
-    timestamps: dict = field(default_factory=dict)  # node_id → unix timestamp
+    nodes: dict = field(default_factory=dict)
+    children: dict = field(default_factory=lambda: defaultdict(list))
+    edges: list = field(default_factory=list)
+    timestamps: dict = field(default_factory=dict)
 
-
-# ---------------------------------------------------------------------------
-# Graph builder
-# ---------------------------------------------------------------------------
 
 class GraphBuilder:
     """Constructs PropagationGraph from raw node/edge data."""
@@ -96,7 +83,7 @@ class GraphBuilder:
                             "type": "retweet"|"reply"|"quote"}]
             }
         """
-        g = PropagationGraph(root_id=data["root_id"])
+        g = PropagationGraph(root_id=str(data["root_id"]))
 
         for node in data.get("nodes", []):
             nid = str(node["id"])
@@ -116,6 +103,8 @@ class GraphBuilder:
         graphs = []
         with open(path, encoding="utf-8") as f:
             for line in f:
+                if not line.strip():
+                    continue
                 obj = json.loads(line)
                 graphs.append(GraphBuilder.from_dict(obj))
         return graphs
@@ -142,7 +131,13 @@ class GraphBuilder:
             if parent_id:
                 edges.append({"from": parent_id, "to": cid, "type": "reply",
                               "timestamp": comment["data"].get("created_utc", 0)})
-            for reply in comment["data"].get("replies", {}).get("data", {}).get("children", []):
+            replies = comment["data"].get("replies")
+            reply_children = (
+                replies.get("data", {}).get("children", [])
+                if isinstance(replies, dict)
+                else []
+            )
+            for reply in reply_children:
                 if reply.get("kind") == "t1":
                     _recurse(reply, cid)
 
@@ -156,10 +151,6 @@ class GraphBuilder:
             "edges": edges,
         })
 
-
-# ---------------------------------------------------------------------------
-# Feature extractor
-# ---------------------------------------------------------------------------
 
 class PropagationAnalyzer:
     """
@@ -175,33 +166,26 @@ class PropagationAnalyzer:
         feat.num_nodes = len(graph.nodes)
         feat.num_edges = len(graph.edges)
 
-        # BFS for depth/breadth stats
         depths = self._bfs_depths(graph)
         if depths:
             depth_vals = list(depths.values())
             feat.max_depth = max(depth_vals)
             feat.avg_depth = sum(depth_vals) / len(depth_vals)
-            # Breadth = max nodes at any depth level
             depth_counts = defaultdict(int)
             for d in depth_vals:
                 depth_counts[d] += 1
             feat.max_breadth = max(depth_counts.values())
 
-        # Branching factor
         if feat.num_nodes > 1:
             feat.branching_factor = feat.num_edges / (feat.num_nodes - 1)
 
-        # Temporal features
         self._compute_temporal(graph, feat)
 
-        # User credibility
         self._compute_credibility(graph, feat)
 
-        # Graph topology (requires networkx)
         if HAS_NX:
             self._compute_topology(graph, feat)
 
-        # Fake propagation score heuristic
         feat.fake_propagation_score = self._score(feat)
 
         return feat
@@ -223,18 +207,17 @@ class PropagationAnalyzer:
             return
         root_ts = ts.get(graph.root_id, min(ts.values()))
         times = sorted([t for t in ts.values()])
-        total_duration = (times[-1] - times[0]) / 60.0  # minutes
+        total_duration = (times[-1] - times[0]) / 60.0
         feat.total_spread_duration_min = total_duration
 
         if total_duration > 0:
-            early_cutoff = root_ts + 30 * 60  # 30 minutes
+            early_cutoff = root_ts + 30 * 60
             early_count = sum(1 for t in ts.values() if t <= early_cutoff and t > root_ts)
             feat.early_spread_ratio = early_count / max(len(ts) - 1, 1)
 
-            # Peak spread: bin into 5-min windows, find max activity window
             bins = defaultdict(int)
             for t in ts.values():
-                window = int((t - root_ts) / 300)  # 5-min bins
+                window = int((t - root_ts) / 300)
                 bins[window] += 1
             peak_window = max(bins, key=bins.__getitem__)
             feat.time_to_peak_spread_min = peak_window * 5.0
@@ -245,7 +228,7 @@ class PropagationAnalyzer:
             return
         bots = sum(1 for n in nodes if n.get("is_bot", False))
         verified = sum(1 for n in nodes if n.get("verified", False))
-        followers = [n.get("followers", 0) for n in nodes]
+        followers = [n.get("followers") or 0 for n in nodes]
         feat.bot_ratio = bots / len(nodes)
         feat.verified_ratio = verified / len(nodes)
         feat.avg_follower_count = sum(followers) / len(followers) if followers else 0
@@ -257,7 +240,6 @@ class PropagationAnalyzer:
         for src, dst, _ in graph.edges:
             G.add_edge(src, dst)
         feat.density = nx.density(G)
-        # Clustering on undirected version
         ug = G.to_undirected()
         if ug.number_of_nodes() > 0:
             feat.clustering_coeff = nx.average_clustering(ug)
@@ -289,10 +271,6 @@ class PropagationAnalyzer:
             score += value * weight
         return round(min(max(score, 0.0), 1.0), 4)
 
-
-# ---------------------------------------------------------------------------
-# GNN-based classifier (PyTorch Geometric) — optional
-# ---------------------------------------------------------------------------
 
 try:
     import torch
@@ -342,12 +320,11 @@ try:
             d = depths.get(nid, 0) / max(max_depth, 1)
             b = float(n.get("is_bot", False))
             v = float(n.get("verified", False))
-            f = math.log10(max(n.get("followers", 1), 1)) / 6.0
+            f = math.log10(max(n.get("followers") or 1, 1)) / 6.0
             t_raw = graph.timestamps.get(nid, ts_min)
             t = (t_raw - ts_min) / max(ts_max - ts_min, 1)
             rows.append([d, b, v, f, t])
 
-        import torch
         x = torch.tensor(rows, dtype=torch.float)
         src = [id_to_idx[e[0]] for e in graph.edges if e[0] in id_to_idx and e[1] in id_to_idx]
         dst = [id_to_idx[e[1]] for e in graph.edges if e[0] in id_to_idx and e[1] in id_to_idx]

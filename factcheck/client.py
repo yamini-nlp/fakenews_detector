@@ -4,7 +4,6 @@ Primary:  Google Fact Check Tools API (free, 1000 req/day)
 Fallback: ClaimBuster API + local claim decomposition
 """
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -13,7 +12,7 @@ import time
 from dataclasses import dataclass, asdict
 from pathlib import Path
 from typing import Optional
-from urllib.parse import urlencode, quote_plus
+from urllib.parse import urlencode, quote
 from urllib.request import urlopen, Request
 from urllib.error import HTTPError, URLError
 
@@ -22,31 +21,31 @@ logger = logging.getLogger(__name__)
 @dataclass
 class FactCheckResult:
     claim: str
-    rating: str               
-    rating_normalized: str    
+    rating: str
+    rating_normalized: str
     publisher: str
     url: str
     review_date: str
     language: str
-    confidence: float        
+    confidence: float
 
 
 RATING_NORMALIZATION = {
-    # FALSE → FAKE
     "false": ("FAKE", 0.95),
     "mostly false": ("FAKE", 0.80),
     "pants on fire": ("FAKE", 1.00),
     "incorrect": ("FAKE", 0.90),
+    "inaccurate": ("FAKE", 0.90),
+    "untrue": ("FAKE", 0.90),
+    "not true": ("FAKE", 0.90),
     "fake": ("FAKE", 0.95),
     "scam": ("FAKE", 0.90),
     "misleading": ("FAKE", 0.70),
     "misinformation": ("FAKE", 0.85),
-    # REAL
     "true": ("REAL", 0.95),
     "mostly true": ("REAL", 0.80),
     "correct": ("REAL", 0.90),
     "accurate": ("REAL", 0.90),
-    # UNVERIFIED / MIXED
     "half true": ("UNVERIFIED", 0.50),
     "mixed": ("UNVERIFIED", 0.50),
     "unproven": ("UNVERIFIED", 0.40),
@@ -55,34 +54,57 @@ RATING_NORMALIZATION = {
     "satire": ("UNVERIFIED", 0.30),
 }
 
+_RATING_KEYS = sorted(RATING_NORMALIZATION, key=len, reverse=True)
+
 
 def _normalize_rating(rating: str) -> tuple[str, float]:
-    key = rating.lower().strip()
-    for k, v in RATING_NORMALIZATION.items():
+    key = re.sub(r"[\s_\-]+", " ", (rating or "").lower()).strip()
+    for k in _RATING_KEYS:
         if k in key:
-            return v
+            return RATING_NORMALIZATION[k]
     return ("UNVERIFIED", 0.30)
+
+
+def _summarize_sources(sources: list[dict]) -> str:
+    parts = []
+    for s in sources:
+        date = (s.get("review_date") or "")[:10]
+        suffix = f" ({date})" if date else ""
+        parts.append(
+            f"{s.get('publisher', 'Unknown')} rated this '{s.get('rating', '')}'{suffix}"
+        )
+    return "; ".join(parts)
+
 
 class DiskCache:
     def __init__(self, cache_dir: str = ".factcheck_cache", ttl_hours: int = 24):
         self.cache_dir = Path(cache_dir)
-        self.cache_dir.mkdir(exist_ok=True)
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.ttl = ttl_hours * 3600
 
     def _key(self, query: str) -> str:
-        return hashlib.md5(query.encode()).hexdigest()
+        return hashlib.md5(query.encode("utf-8"), usedforsecurity=False).hexdigest()
 
     def get(self, query: str) -> Optional[list]:
         f = self.cache_dir / (self._key(query) + ".json")
-        if f.exists():
-            data = json.loads(f.read_text())
+        if not f.exists():
+            return None
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
             if time.time() - data["ts"] < self.ttl:
                 return data["results"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
         return None
 
     def set(self, query: str, results: list):
         f = self.cache_dir / (self._key(query) + ".json")
-        f.write_text(json.dumps({"ts": time.time(), "results": results}))
+        try:
+            f.write_text(
+                json.dumps({"ts": time.time(), "results": results}), encoding="utf-8"
+            )
+        except OSError as e:
+            logger.warning(f"Could not write fact-check cache: {e}")
 
 class GoogleFactCheckClient:
     """
@@ -106,9 +128,13 @@ class GoogleFactCheckClient:
         max_age_days: int = 3650,
         page_size: int = 10,
     ) -> list[FactCheckResult]:
-        cached = self.cache.get(query)
+        cache_key = f"{language_code}|{max_age_days}|{page_size}|{query}"
+        cached = self.cache.get(cache_key)
         if cached is not None:
-            return [FactCheckResult(**r) for r in cached]
+            try:
+                return [FactCheckResult(**r) for r in cached]
+            except TypeError:
+                logger.warning("Ignoring incompatible fact-check cache entry")
 
         params = {
             "key": self.api_key,
@@ -122,16 +148,16 @@ class GoogleFactCheckClient:
         try:
             req = Request(url, headers={"Accept": "application/json"})
             with urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(resp.read().decode("utf-8"))
         except HTTPError as e:
             logger.error(f"Google Fact Check API error {e.code}: {e.reason}")
             return []
-        except URLError as e:
-            logger.error(f"Network error: {e}")
+        except (URLError, OSError, ValueError) as e:
+            logger.error(f"Google Fact Check request failed: {e}")
             return []
 
         results = self._parse_response(data)
-        self.cache.set(query, [asdict(r) for r in results])
+        self.cache.set(cache_key, [asdict(r) for r in results])
         return results
 
     def _parse_response(self, data: dict) -> list[FactCheckResult]:
@@ -167,11 +193,11 @@ class ClaimBusterClient:
 
     def score_claims(self, text: str) -> list[dict]:
         """Returns list of {sentence, score} sorted by check-worthiness."""
-        url = f"{self.BASE_URL}{quote_plus(text)}"
+        url = f"{self.BASE_URL}{quote(text, safe='')}"
         req = Request(url, headers={"x-api-key": self.api_key})
         try:
             with urlopen(req, timeout=10) as resp:
-                data = json.loads(resp.read().decode())
+                data = json.loads(resp.read().decode("utf-8"))
             return sorted(
                 data.get("results", []),
                 key=lambda x: x.get("score", 0),
@@ -242,19 +268,14 @@ class FactChecker:
         total = sum(vote_weights.values()) or 1
         confidence = vote_weights[verdict] / total
 
-        summary_parts = []
-        for r in results[:3]:
-            summary_parts.append(
-                f"{r.publisher} rated this '{r.rating}' ({r.review_date[:10]})"
-            )
-        summary = "; ".join(summary_parts)
+        sources = [asdict(r) for r in results]
 
         return {
             "verdict": verdict,
             "confidence": round(confidence, 3),
-            "sources": [asdict(r) for r in results],
+            "sources": sources,
             "check_worthiness": worthiness,
-            "summary": summary,
+            "summary": _summarize_sources(sources[:3]),
         }
 
     def check_article(self, title: str, body: str = "", language: str = "en") -> dict:
@@ -270,6 +291,7 @@ class FactChecker:
             return {
                 "verdict": "NO_DATA",
                 "confidence": 0.0,
+                "sources": [],
                 "claims_checked": [],
                 "summary": "No verifiable claims found.",
             }
@@ -281,13 +303,28 @@ class FactChecker:
         verdict = max(agg, key=agg.__getitem__)
         total = sum(agg.values()) or 1
 
+        sources = []
+        seen = set()
+        for r in valid:
+            for s in r["sources"]:
+                key = s.get("url") or (s.get("publisher"), s.get("claim"), s.get("rating"))
+                if key in seen:
+                    continue
+                seen.add(key)
+                sources.append(s)
+
+        summary = _summarize_sources(sources[:3]) or (
+            f"Checked {len(valid)} claims. Verdict: {verdict}."
+        )
+
         return {
             "verdict": verdict,
             "confidence": round(agg[verdict] / total, 3),
+            "sources": sources,
             "claims_checked": [
                 {"claim": c, **r} for c, r in zip(claims, results)
             ],
-            "summary": f"Checked {len(valid)} claims. Verdict: {verdict}.",
+            "summary": summary,
         }
 
     @staticmethod
@@ -296,8 +333,8 @@ class FactChecker:
         Heuristic claim extractor: title + first sentences with factual markers.
         For production, replace with a dedicated claim-detection model.
         """
-        sentences = [title.strip()] if title else []
-        for sent in re.split(r"(?<=[.!?])\s+", body):
+        sentences = [title.strip()] if title and title.strip() else []
+        for sent in re.split(r"(?<=[.!?])\s+", body or ""):
             sent = sent.strip()
             if len(sent) < 20:
                 continue

@@ -1,5 +1,5 @@
 from classifier.model import FakeNewsClassifier
-from classifier.datasets import load_liar, split_records
+from classifier.datasets import load_liar
 
 print("Loading data...")
 train = load_liar("data/train.tsv")
@@ -16,8 +16,7 @@ history = clf.fine_tune(
     epochs=3,
     batch_size=16,
     lr=2e-5,
+    max_len=128,
 )
 
-print("Saving model...")
-clf.save("checkpoints/best")
-print("Done! Model saved to checkpoints/best")
+print("Done! Best checkpoint (lowest validation loss) saved to checkpoints/best")

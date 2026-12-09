@@ -7,7 +7,7 @@ If any component lacks data, it gracefully degrades and reweights others.
 
 import logging
 import time
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass, asdict, is_dataclass
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -15,8 +15,8 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class DetectionResult:
-    verdict: str               
-    confidence: float          
+    verdict: str
+    confidence: float
 
     bert_label: str
     bert_confidence: float
@@ -27,7 +27,7 @@ class DetectionResult:
     factcheck_summary: str
     factcheck_sources: list
 
-    graph_score: float         
+    graph_score: float
     graph_features: dict
 
     processing_time_ms: float
@@ -44,12 +44,12 @@ LABEL_TO_FAKE_PROB = {
     "FAKE": 1.0,
     "UNVERIFIED": 0.5,
     "REAL": 0.0,
-    "NO_DATA": None,  
+    "NO_DATA": None,
 }
 
 
-FAKE_THRESHOLD = 0.72   
-REAL_THRESHOLD = 0.30   
+FAKE_THRESHOLD = 0.72
+REAL_THRESHOLD = 0.30
 
 MIN_BERT_CONFIDENCE = 0.60
 
@@ -67,7 +67,7 @@ class FakeNewsDetectionPipeline:
         result = pipeline.detect(
             title="...",
             body="...",
-            propagation_graph=graph_dict,   # optional
+            propagation_graph=graph_dict,
         )
     """
 
@@ -126,8 +126,8 @@ class FakeNewsDetectionPipeline:
             factcheck_summary=fc_result.get("summary", ""),
             factcheck_sources=fc_result.get("sources", []),
             graph_score=graph_result,
-            graph_features=asdict(graph_feats) if graph_feats else {},
-            processing_time_ms=round(elapsed_ms, 1),
+            graph_features=asdict(graph_feats) if is_dataclass(graph_feats) else {},
+            processing_time_ms=round(elapsed_ms, 3),
             components_used=components_used,
             explanation=explanation,
         )
@@ -151,11 +151,13 @@ class FakeNewsDetectionPipeline:
             return {"verdict": "NO_DATA", "confidence": 0.0, "summary": "", "sources": []}
 
     def _run_graph(self, graph_dict: Optional[dict]):
-        from graph.propagation import GraphBuilder, PropagationAnalyzer, GraphFeatures
+        from graph.propagation import GraphBuilder
         if not self.graph_analyzer or not graph_dict:
             return -1.0, None
         try:
             g = GraphBuilder.from_dict(graph_dict)
+            if not g.nodes:
+                return -1.0, None
             feats = self.graph_analyzer.analyze(g)
             return feats.fake_propagation_score, feats
         except Exception as e:
@@ -289,6 +291,10 @@ class FakeNewsDetectionPipeline:
             f1 = 2 * prec * rec / (prec + rec) if (prec + rec) > 0 else 0
             metrics[lbl] = {"precision": prec, "recall": rec, "f1": f1, "support": tp + fn}
 
-        accuracy = sum(1 for t, p in zip(y_true, y_pred) if t == p) / len(y_true)
+        accuracy = (
+            sum(1 for t, p in zip(y_true, y_pred) if t == p) / len(y_true)
+            if y_true
+            else 0.0
+        )
         metrics["accuracy"] = accuracy
         return metrics

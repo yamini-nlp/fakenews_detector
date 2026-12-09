@@ -15,26 +15,62 @@ Run with:
 
 import os
 import logging
+import threading
 from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, HTTPException, BackgroundTasks
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _load_env_file(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError as e:
+        logger.warning(f"Could not read {path}: {e}")
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].lstrip()
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
+_load_env_file(PROJECT_ROOT / ".env")
+
+
 class ArticleRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     title: str = Field(..., min_length=1, max_length=2000)
     body: str = Field("", max_length=20000)
     language: str = Field("en", pattern=r"^[a-z]{2}$")
     propagation_graph: Optional[dict] = None
 
 class BatchRequest(BaseModel):
-    articles: list[ArticleRequest] = Field(..., max_items=50)
+    articles: list[ArticleRequest] = Field(..., max_length=50)
 
 class ClaimRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
     claim: str = Field(..., min_length=1, max_length=1000)
     language: str = "en"
 
@@ -47,44 +83,77 @@ _pipeline = None
 _classifier = None
 _fact_checker = None
 _graph_analyzer = None
+_pipeline_lock = threading.Lock()
+
+
+def _resolve_model_path() -> str:
+    model_path = os.getenv("MODEL_CHECKPOINT", "").strip()
+    if model_path:
+        return model_path
+    default_path = PROJECT_ROOT / "checkpoints" / "best"
+    if (default_path / "config.json").exists():
+        return str(default_path)
+    return ""
 
 
 def get_pipeline():
     global _pipeline, _classifier, _fact_checker, _graph_analyzer
-    if _pipeline is None:
+    if _pipeline is not None:
+        return _pipeline
+    with _pipeline_lock:
+        if _pipeline is not None:
+            return _pipeline
+
         from pipeline.orchestrator import FakeNewsDetectionPipeline
         from factcheck.client import FactChecker
         from graph.propagation import PropagationAnalyzer
 
-        google_key = os.getenv("GOOGLE_FACTCHECK_API_KEY", "")
-        claimbuster_key = os.getenv("CLAIMBUSTER_API_KEY", "")
-        model_path = os.getenv("MODEL_CHECKPOINT", "")
+        google_key = os.getenv("GOOGLE_FACTCHECK_API_KEY", "").strip()
+        claimbuster_key = os.getenv("CLAIMBUSTER_API_KEY", "").strip()
+        model_path = _resolve_model_path()
 
-        _fact_checker = FactChecker(
+        fact_checker = FactChecker(
             google_api_key=google_key,
             claimbuster_api_key=claimbuster_key,
         )
-        _graph_analyzer = PropagationAnalyzer()
+        graph_analyzer = PropagationAnalyzer()
 
+        classifier = None
         if model_path:
-            model_file = os.path.join(model_path, "config.json")
-            if os.path.exists(model_file):
-                from classifier.model import FakeNewsClassifier
-                _classifier = FakeNewsClassifier.load(model_path)
-                logger.info(f"Loaded BERT model from {model_path}")
+            if os.path.exists(os.path.join(model_path, "config.json")):
+                try:
+                    from classifier.model import FakeNewsClassifier
+                    classifier = FakeNewsClassifier.load(model_path)
+                    logger.info(f"Loaded BERT model from {model_path}")
+                except Exception as e:
+                    logger.error(
+                        f"Failed to load BERT model from {model_path}: {e}", exc_info=True
+                    )
+                    classifier = None
             else:
                 logger.warning(f"Model files not found at {model_path} — BERT disabled")
-                _classifier = None
         else:
             logger.warning("No MODEL_CHECKPOINT set — BERT component disabled")
-            _classifier = None
 
-        _pipeline = FakeNewsDetectionPipeline(
-            classifier=_classifier,
-            fact_checker=_fact_checker,
-            graph_analyzer=_graph_analyzer,
+        pipeline = FakeNewsDetectionPipeline(
+            classifier=classifier,
+            fact_checker=fact_checker,
+            graph_analyzer=graph_analyzer,
         )
+
+        _fact_checker = fact_checker
+        _graph_analyzer = graph_analyzer
+        _classifier = classifier
+        _pipeline = pipeline
     return _pipeline
+
+
+def _pipeline_or_503():
+    try:
+        return get_pipeline()
+    except Exception as e:
+        logger.error(f"Pipeline unavailable: {e}", exc_info=True)
+        raise HTTPException(status_code=503, detail="Detection pipeline is unavailable")
 
 
 @asynccontextmanager
@@ -120,9 +189,9 @@ async def health():
 
 
 @app.post("/detect")
-async def detect(req: ArticleRequest):
+def detect(req: ArticleRequest):
     """Full pipeline detection on a single article."""
-    pipeline = get_pipeline()
+    pipeline = _pipeline_or_503()
     try:
         result = pipeline.detect(
             title=req.title,
@@ -130,16 +199,16 @@ async def detect(req: ArticleRequest):
             propagation_graph=req.propagation_graph,
             language=req.language,
         )
-        return result.__dict__
+        return asdict(result)
     except Exception as e:
         logger.error(f"Detection error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Detection failed due to an internal error")
 
 
 @app.post("/detect/batch")
-async def detect_batch(req: BatchRequest):
+def detect_batch(req: BatchRequest):
     """Batch detection — up to 50 articles."""
-    pipeline = get_pipeline()
+    pipeline = _pipeline_or_503()
     try:
         articles = [
             {
@@ -151,36 +220,42 @@ async def detect_batch(req: BatchRequest):
             for a in req.articles
         ]
         results = pipeline.detect_batch(articles)
-        return [r.__dict__ for r in results]
+        return [asdict(r) for r in results]
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        logger.error(f"Batch detection error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Batch detection failed due to an internal error")
 
 
 @app.post("/classify")
-async def classify_only(req: ArticleRequest):
+def classify_only(req: ArticleRequest):
     """BERT-only classification, no fact-check or graph."""
-    pipeline = get_pipeline()
+    pipeline = _pipeline_or_503()
     if not pipeline.classifier:
         raise HTTPException(status_code=503, detail="BERT model not loaded")
-    result = pipeline._run_bert(req.title, req.body)
-    return result
+    try:
+        return pipeline.classifier.predict(req.title, req.body)
+    except Exception as e:
+        logger.error(f"Classification error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Classification failed due to an internal error")
 
 
 @app.post("/factcheck")
-async def factcheck_only(req: ClaimRequest):
+def factcheck_only(req: ClaimRequest):
     """Fact-check a single claim via Google Fact Check API."""
-    pipeline = get_pipeline()
+    pipeline = _pipeline_or_503()
     if not pipeline.fact_checker:
         raise HTTPException(status_code=503, detail="Fact-checker not configured")
-    result = pipeline.fact_checker.check(req.claim, req.language)
-    return result
+    try:
+        return pipeline.fact_checker.check(req.claim, req.language)
+    except Exception as e:
+        logger.error(f"Fact-check error: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="Fact-check failed due to an internal error")
 
 
 @app.post("/graph")
-async def graph_only(req: GraphRequest):
+def graph_only(req: GraphRequest):
     """Analyze a propagation graph."""
     from graph.propagation import GraphBuilder, PropagationAnalyzer
-    from dataclasses import asdict
     try:
         g = GraphBuilder.from_dict({
             "root_id": req.root_id,
@@ -190,8 +265,10 @@ async def graph_only(req: GraphRequest):
         analyzer = PropagationAnalyzer()
         features = analyzer.analyze(g)
         return asdict(features)
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except KeyError as e:
+        raise HTTPException(status_code=400, detail=f"Invalid graph data: missing field {e}")
+    except (ValueError, TypeError, AttributeError) as e:
+        raise HTTPException(status_code=400, detail=f"Invalid graph data: {e}")
 
 if __name__ == "__main__":
     import uvicorn

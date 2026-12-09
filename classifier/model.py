@@ -165,7 +165,7 @@ class FakeNewsClassifier:
                 preds = out.logits.argmax(-1)
                 correct += (preds == batch["label"].to(self.device)).sum().item()
                 total += len(batch["label"])
-        return total_loss / len(dataloader), correct / total
+        return total_loss / max(len(dataloader), 1), correct / max(total, 1)
 
     def predict(self, text: str, body: str = "") -> dict:
         """

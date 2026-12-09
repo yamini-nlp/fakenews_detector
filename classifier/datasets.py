@@ -6,7 +6,6 @@ All loaders normalize to: {"text": str, "body": str, "label": int, "source": str
 import csv
 import json
 from pathlib import Path
-from typing import Iterator
 import logging
 
 logger = logging.getLogger(__name__)
@@ -31,7 +30,7 @@ def load_liar(tsv_path: str | Path) -> list[dict]:
     """
     records = []
     with open(tsv_path, newline="", encoding="utf-8") as f:
-        reader = csv.reader(f, delimiter="\t")
+        reader = csv.reader(f, delimiter="\t", quoting=csv.QUOTE_NONE)
         for row in reader:
             if len(row) < 3:
                 continue
@@ -82,6 +81,8 @@ def load_clef(jsonl_path: str | Path) -> list[dict]:
     records = []
     with open(jsonl_path, encoding="utf-8") as f:
         for line in f:
+            if not line.strip():
+                continue
             obj = json.loads(line)
             label = 1 if obj.get("class_label", "No") == "Yes" else 0
             records.append(
@@ -109,7 +110,7 @@ def load_csv(
     """
     BOOL_MAP = {
         "0": 0, "false": 0, "real": 0, "legit": 0,
-        "1": 1, "true": 1, "fake": 1, "FALSE": 1,
+        "1": 1, "true": 1, "fake": 1,
     }
     records = []
     with open(path, newline="", encoding="utf-8") as f:

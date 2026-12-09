@@ -1,6 +1,19 @@
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 
-const API_URL = process.env.REACT_APP_API_URL || "http://localhost:8000";
+const API_URL = (process.env.REACT_APP_API_URL || "http://localhost:8000").replace(/\/+$/, "");
+const REQUEST_TIMEOUT_MS = 120000;
+const DEMO_DELAY_MS = 700;
+const MAX_TITLE_LENGTH = 2000;
+const MAX_BODY_LENGTH = 20000;
+
+function describeDetail(detail) {
+  if (!detail) return "";
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) {
+    return detail.map(d => (d && d.msg) || JSON.stringify(d)).join("; ");
+  }
+  return JSON.stringify(detail);
+}
 
 const VERDICT_CONFIG = {
   FAKE:       { color: "#ff3b3b", bg: "#1a0000", border: "#ff3b3b", icon: "⚠", glow: "0 0 30px #ff3b3b55", label: "FAKE" },
@@ -71,7 +84,7 @@ function RadialScore({ score, label, color }) {
 
   return (
     <div style={{ textAlign: "center", minWidth: 70 }}>
-      <svg width={70} height={70} style={{ transform: "rotate(-90deg)" }}>
+      <svg width={70} height={70} aria-hidden="true" style={{ transform: "rotate(-90deg)" }}>
         <circle cx={35} cy={35} r={r} fill="none" stroke="#1a1a1a" strokeWidth={5} />
         <circle cx={35} cy={35} r={r} fill="none" stroke={color} strokeWidth={5}
           strokeDasharray={circ} strokeDashoffset={dash}
@@ -138,7 +151,6 @@ function ResultPanel({ result }) {
       transition: "all 0.5s cubic-bezier(0.4,0,0.2,1)",
     }}>
 
-      {/* Main verdict card */}
       <div style={{
         background: cfg.bg, border: `1px solid ${cfg.border}`,
         borderRadius: 12, padding: "28px 24px", marginBottom: 12,
@@ -155,14 +167,12 @@ function ResultPanel({ result }) {
           </span>
         </div>
 
-        {/* Three radial scores */}
         <div style={{ marginTop: 16, display: "flex", justifyContent: "center", gap: 28 }}>
           <RadialScore score={result.bert?.confidence || 0}  label="BERT"       color="#7b68ee" />
           <RadialScore score={fcConf}                        label="Fact-check" color="#00bcd4" />
           <RadialScore score={graphScore}                    label="Graph"      color="#ff7043" />
         </div>
 
-        {/* Explanation */}
         {result.explanation && (
           <div style={{
             marginTop: 16, fontSize: 10, color: "#444", lineHeight: 1.7,
@@ -174,7 +184,6 @@ function ResultPanel({ result }) {
         )}
       </div>
 
-      {/* BERT + Fact-check row */}
       <div style={{ display: "flex", gap: 10, marginBottom: 10, flexWrap: "wrap" }}>
 
         <ComponentCard title="BERT Classifier" icon="🧠" accent="#7b68ee">
@@ -210,7 +219,6 @@ function ResultPanel({ result }) {
         </ComponentCard>
       </div>
 
-      {/* Graph analysis */}
       <ComponentCard title="Propagation Graph Analysis" icon="🕸" accent="#ff7043">
         <div style={{ display: "flex", gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
           <RadialScore score={graphScore} label="Fake spread score" color="#ff7043" />
@@ -261,20 +269,56 @@ export default function App() {
   const [error, setError]             = useState("");
   const [apiStatus, setApiStatus]     = useState("unknown");
 
-  useEffect(() => {
-    fetch(`${API_URL}/health`)
-      .then(r => r.ok ? setApiStatus("ok") : setApiStatus("down"))
-      .catch(() => setApiStatus("down"));
+  const abortRef     = useRef(null);
+  const requestIdRef = useRef(0);
+  const demoTimerRef = useRef(null);
+
+  const cancelPending = useCallback(() => {
+    requestIdRef.current += 1;
+    if (demoTimerRef.current) {
+      clearTimeout(demoTimerRef.current);
+      demoTimerRef.current = null;
+    }
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
   }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch(`${API_URL}/health`, { signal: controller.signal })
+      .then(r => setApiStatus(r.ok ? "ok" : "down"))
+      .catch(err => { if (err.name !== "AbortError") setApiStatus("down"); });
+    return () => controller.abort();
+  }, []);
+
+  useEffect(() => cancelPending, [cancelPending]);
 
   const runDemo = useCallback((article) => {
+    cancelPending();
+    const id = requestIdRef.current;
     setError("");
     setAnalyzing(true);
-    setTimeout(() => { setActiveDemo(article); setAnalyzing(false); }, 700);
-  }, []);
+    demoTimerRef.current = setTimeout(() => {
+      if (id !== requestIdRef.current) return;
+      demoTimerRef.current = null;
+      setActiveDemo(article);
+      setAnalyzing(false);
+    }, DEMO_DELAY_MS);
+  }, [cancelPending]);
 
   const runCustom = useCallback(async () => {
-    if (!customTitle.trim()) return;
+    const title = customTitle.trim();
+    if (!title || abortRef.current) return;
+
+    cancelPending();
+    const id = requestIdRef.current;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    let timedOut = false;
+    const timeoutId = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT_MS);
+
     setError("");
     setAnalyzing(true);
     setActiveDemo(null);
@@ -283,18 +327,29 @@ export default function App() {
       const res = await fetch(`${API_URL}/detect`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: customTitle.trim(), body: customBody.trim() }),
+        body: JSON.stringify({ title, body: customBody.trim() }),
+        signal: controller.signal,
       });
 
       if (!res.ok) {
-        const text = await res.text();
-        throw new Error(`Server returned ${res.status}: ${text}`);
+        let message = "";
+        try {
+          const payload = await res.json();
+          message = describeDetail(payload.detail);
+        } catch (parseErr) {
+          message = res.statusText || "";
+        }
+        const httpErr = new Error(message || "Request failed");
+        httpErr.status = res.status;
+        throw httpErr;
       }
 
       const data = await res.json();
+      if (id !== requestIdRef.current) return;
 
+      setApiStatus("ok");
       setActiveDemo({
-        title:       customTitle,
+        title,
         body:        customBody,
         verdict:     data.verdict     || "UNKNOWN",
         confidence:  data.confidence  ?? 0,
@@ -316,19 +371,32 @@ export default function App() {
       });
 
     } catch (err) {
+      if (id !== requestIdRef.current) return;
       console.error("Detection error:", err);
-      setError(
-        apiStatus === "down"
-          ? "Backend is not running. Start it with: uvicorn api.server:app --port 8000 --reload"
-          : `Detection failed: ${err.message}`
-      );
+      if (timedOut) {
+        setError("The backend took too long to respond. It may be starting up — please try again in a moment.");
+      } else if (err.status) {
+        setError(`Detection failed (${err.status}): ${err.message}`);
+      } else if (err instanceof TypeError) {
+        setApiStatus("down");
+        setError(`Cannot reach the backend at ${API_URL}. Start it with: uvicorn api.server:app --port 8000 --reload`);
+      } else {
+        setError(`Detection failed: ${err.message}`);
+      }
     } finally {
-      setAnalyzing(false);
+      clearTimeout(timeoutId);
+      if (id === requestIdRef.current) {
+        abortRef.current = null;
+        setAnalyzing(false);
+      }
     }
-  }, [customTitle, customBody, apiStatus]);
+  }, [customTitle, customBody, cancelPending]);
 
   const handleKeyDown = (e) => {
-    if (e.key === "Enter" && !e.shiftKey) runCustom();
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      runCustom();
+    }
   };
 
   return (
@@ -338,7 +406,6 @@ export default function App() {
       padding: "0 0 80px",
     }}>
 
-      {/* Header */}
       <div style={{
         borderBottom: "1px solid #111", padding: "18px 32px",
         display: "flex", alignItems: "center", gap: 14,
@@ -354,7 +421,6 @@ export default function App() {
             BERT · FACT-CHECK · GRAPH
           </span>
         </div>
-        {/* Live API status dot */}
         <div style={{ display: "flex", alignItems: "center", gap: 5, fontSize: 9, color: "#333" }}>
           <div style={{
             width: 6, height: 6, borderRadius: "50%",
@@ -366,8 +432,7 @@ export default function App() {
 
       <div style={{ maxWidth: 860, margin: "0 auto", padding: "32px 20px" }}>
 
-        {/* Tabs */}
-        <div style={{
+        <div role="tablist" aria-label="Input mode" style={{
           display: "flex", marginBottom: 28,
           border: "1px solid #161616", borderRadius: 8,
           overflow: "hidden", width: "fit-content",
@@ -376,7 +441,7 @@ export default function App() {
             { key: "demo",   label: "Demo Articles" },
             { key: "custom", label: "Analyze Custom" },
           ].map(({ key, label }, i) => (
-            <button key={key} onClick={() => setTab(key)} style={{
+            <button key={key} type="button" role="tab" aria-selected={tab === key} onClick={() => setTab(key)} style={{
               padding: "9px 22px", border: "none", cursor: "pointer",
               fontSize: 10, fontWeight: 700, letterSpacing: "0.1em",
               fontFamily: "inherit", textTransform: "uppercase",
@@ -388,7 +453,6 @@ export default function App() {
           ))}
         </div>
 
-        {/* Demo tab */}
         {tab === "demo" && (
           <div style={{ marginBottom: 28 }}>
             <div style={{ fontSize: 9, color: "#333", marginBottom: 14, letterSpacing: "0.12em" }}>
@@ -398,7 +462,7 @@ export default function App() {
               {DEMO_ARTICLES.map((art, i) => {
                 const cfg = VERDICT_CONFIG[art.verdict];
                 return (
-                  <button key={i} onClick={() => runDemo(art)} style={{
+                  <button key={i} type="button" onClick={() => runDemo(art)} style={{
                     background: "#0d0d0d", border: "1px solid #161616",
                     borderRadius: 8, padding: "14px 18px", cursor: "pointer",
                     textAlign: "left", display: "flex", alignItems: "center",
@@ -420,7 +484,6 @@ export default function App() {
           </div>
         )}
 
-        {/* Custom tab */}
         {tab === "custom" && (
           <div style={{ marginBottom: 28 }}>
             <div style={{ fontSize: 9, color: "#333", marginBottom: 14, letterSpacing: "0.12em" }}>
@@ -428,6 +491,9 @@ export default function App() {
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <input
+                type="text"
+                aria-label="Article headline or claim"
+                maxLength={MAX_TITLE_LENGTH}
                 value={customTitle}
                 onChange={e => setCustomTitle(e.target.value)}
                 onKeyDown={handleKeyDown}
@@ -442,6 +508,8 @@ export default function App() {
                 onBlur={e => e.target.style.borderColor = "#1a1a1a"}
               />
               <textarea
+                aria-label="Article body (optional)"
+                maxLength={MAX_BODY_LENGTH}
                 value={customBody}
                 onChange={e => setCustomBody(e.target.value)}
                 placeholder="Article body (optional — adds more context for BERT)..."
@@ -459,6 +527,7 @@ export default function App() {
 
               <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                 <button
+                  type="button"
                   onClick={runCustom}
                   disabled={!customTitle.trim() || analyzing}
                   style={{
@@ -478,7 +547,7 @@ export default function App() {
               </div>
 
               {error && (
-                <div style={{
+                <div role="alert" style={{
                   color: "#ff3b3b", fontSize: 11, lineHeight: 1.6,
                   padding: "10px 14px", background: "#110000",
                   border: "1px solid #ff3b3b22", borderRadius: 6,
@@ -490,9 +559,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Analyzing spinner */}
         {analyzing && (
-          <div style={{ textAlign: "center", padding: "52px 0", color: "#2a2a2a" }}>
+          <div role="status" aria-live="polite" style={{ textAlign: "center", padding: "52px 0", color: "#2a2a2a" }}>
             <div style={{ fontSize: 10, letterSpacing: "0.2em", marginBottom: 18 }}>ANALYZING</div>
             <div style={{ display: "flex", justifyContent: "center", gap: 8 }}>
               {["BERT", "FACT-CHECK", "GRAPH"].map((s, i) => (
@@ -507,10 +575,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Results */}
         {activeDemo && !analyzing && <ResultPanel result={activeDemo} />}
 
-        {/* Empty state */}
         {!activeDemo && !analyzing && (
           <div style={{
             border: "1px solid #111", borderRadius: 8,
